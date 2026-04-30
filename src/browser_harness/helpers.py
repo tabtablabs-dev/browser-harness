@@ -224,6 +224,91 @@ def press_key(key, modifiers=0):
         cdp("Input.dispatchKeyEvent", type="char", text=text, **{k: v for k, v in base.items() if k != "text"})
     cdp("Input.dispatchKeyEvent", type="keyUp", **base)
 
+
+def _rects_overlap(a, b):
+    return (
+        a["x"] < b["x"] + b["w"] and a["x"] + a["w"] > b["x"] and
+        a["y"] < b["y"] + b["h"] and a["y"] + a["h"] > b["y"]
+    )
+
+
+def _turnstileish(text):
+    text = (text or "").lower()
+    return any(s in text for s in ("turnstile", "verify you are human", "cloudflare", "challenge"))
+
+
+def _turnstile_focus_matches(active, candidates):
+    if not active:
+        return False, "no-active-element"
+    label = " ".join(str(active.get(k) or "") for k in ("tag", "id", "class", "type", "role", "title", "aria", "name", "text"))
+    if _turnstileish(label):
+        return True, "label"
+    looks_like_widget = 250 <= active.get("w", 0) <= 360 and 45 <= active.get("h", 0) <= 100
+    overlaps = any(_turnstileish(c.get("name")) and _rects_overlap(active, c) for c in candidates)
+    return bool(looks_like_widget and overlaps), "geometry-overlap" if looks_like_widget and overlaps else "no-match"
+
+
+def _turnstile_focus_state():
+    raw = js(r"""
+(() => {
+  const box = (el) => {
+    const r = el.getBoundingClientRect();
+    return {x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height)};
+  };
+  const attrs = (el) => ({
+    tag: el.tagName,
+    id: el.id || '',
+    class: el.className || '',
+    type: el.getAttribute('type') || '',
+    role: el.getAttribute('role') || '',
+    title: el.getAttribute('title') || '',
+    aria: el.getAttribute('aria-label') || '',
+    name: el.getAttribute('name') || '',
+    text: (el.innerText || el.value || '').slice(0, 200),
+  });
+  const active = document.activeElement;
+  return {
+    active: active ? {...attrs(active), ...box(active)} : null,
+    candidates: [...document.querySelectorAll('iframe, [data-sitekey], .cf-turnstile')]
+      .map((el) => ({name: [el.tagName, el.getAttribute('src') || '', el.getAttribute('title') || '', el.className || '', el.getAttribute('data-sitekey') || ''].join(' '), ...box(el)}))
+      .filter((c) => c.w > 0 && c.h > 0),
+  };
+})()
+""")
+    active = raw.get("active") if raw else None
+    candidates = raw.get("candidates", []) if raw else []
+    matches, reason = _turnstile_focus_matches(active, candidates)
+    return {**(active or {}), "candidate_count": len(candidates), "matches": matches, "reason": reason}
+
+
+def _dispatch_space_key_for_turnstile():
+    # macOS Space nativeVirtualKeyCode is 49. This path matched Cloudflare
+    # Turnstile where press_key(" ") / coordinate clicks did not activate it.
+    base = {"key": " ", "code": "Space", "windowsVirtualKeyCode": 32, "nativeVirtualKeyCode": 49}
+    cdp("Input.dispatchKeyEvent", type="keyDown", text=" ", **base)
+    cdp("Input.dispatchKeyEvent", type="keyUp", **base)
+
+
+def click_cloudflare_turnstile(max_tabs=18, settle=0.25, wait_after=8.0):
+    """Activate a focused Cloudflare Turnstile checkbox by keyboard.
+
+    The helper tabs until focus lands on the Turnstile widget, then sends a raw
+    CDP Space key event. This avoids closed shadow-root/iframe DOM access and
+    matches managed Turnstile flows where coordinate clicks are ignored.
+    """
+    last_state = None
+    for i in range(1, max_tabs + 1):
+        press_key("Tab")
+        time.sleep(settle)
+        last_state = _turnstile_focus_state()
+        if last_state.get("matches"):
+            _dispatch_space_key_for_turnstile()
+            if wait_after:
+                time.sleep(wait_after)
+            return {"activated": True, "tab_presses": i, "focus": last_state}
+    raise RuntimeError(f"Turnstile focus not found after {max_tabs} Tab presses; last focus: {last_state}")
+
+
 def scroll(x, y, dy=-300, dx=0):
     cdp("Input.dispatchMouseEvent", type="mouseWheel", x=x, y=y, deltaX=dx, deltaY=dy)
 
