@@ -237,19 +237,32 @@ def _turnstileish(text):
     return any(s in text for s in ("turnstile", "verify you are human", "cloudflare", "challenge"))
 
 
+def _turnstile_supportish(text):
+    text = (text or "").lower()
+    return any(s in text for s in ("troubleshooting", "contact us", "support", "errors", "error"))
+
+
 def _turnstile_focus_matches(active, candidates):
     if not active:
         return False, "no-active-element"
-    label = " ".join(str(active.get(k) or "") for k in ("tag", "id", "class", "type", "role", "title", "aria", "name", "text"))
+    label = " ".join(
+        str(active.get(k) or "")
+        for k in ("tag", "id", "class", "type", "role", "title", "aria", "name", "text", "href")
+    )
+    tag = str(active.get("tag") or "").upper()
+    if tag == "A" and _turnstile_supportish(label):
+        return False, "support-link"
+    if tag == "A" and "cloudflare" in label.lower() and "verify you are human" not in label.lower() and "turnstile" not in label.lower():
+        return False, "cloudflare-link"
     if _turnstileish(label):
         return True, "label"
-    looks_like_widget = 250 <= active.get("w", 0) <= 360 and 45 <= active.get("h", 0) <= 100
+    looks_like_widget = 240 <= active.get("w", 0) <= 380 and 40 <= active.get("h", 0) <= 120
     overlaps = any(_turnstileish(c.get("name")) and _rects_overlap(active, c) for c in candidates)
     return bool(looks_like_widget and overlaps), "geometry-overlap" if looks_like_widget and overlaps else "no-match"
 
 
-def _turnstile_focus_state():
-    raw = js(r"""
+def _turnstile_state():
+    return js(r"""
 (() => {
   const box = (el) => {
     const r = el.getBoundingClientRect();
@@ -264,21 +277,95 @@ def _turnstile_focus_state():
     title: el.getAttribute('title') || '',
     aria: el.getAttribute('aria-label') || '',
     name: el.getAttribute('name') || '',
+    href: el.getAttribute('href') || '',
     text: (el.innerText || el.value || '').slice(0, 200),
   });
+  const visible = (el) => {
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+  };
+  const candidateSelectors = [
+    'iframe[src*="challenges.cloudflare.com"]',
+    'iframe[title*="turnstile" i]',
+    'iframe[title*="challenge" i]',
+    '.cf-turnstile',
+    '[data-sitekey]',
+    'input[name="cf-turnstile-response"]'
+  ];
+  const seen = new Set();
+  const candidates = [];
+  for (const el of document.querySelectorAll(candidateSelectors.join(','))) {
+    let target = el;
+    if (!visible(target) && el.parentElement) target = el.parentElement;
+    if (!visible(target)) continue;
+    const key = target.tagName + ':' + Math.round(target.getBoundingClientRect().x) + ':' + Math.round(target.getBoundingClientRect().y);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    candidates.push({
+      name: [el.tagName, el.getAttribute('src') || '', el.getAttribute('title') || '', el.className || '', el.getAttribute('data-sitekey') || '', el.getAttribute('name') || ''].join(' '),
+      ...box(target)
+    });
+  }
   const active = document.activeElement;
+  const response = document.querySelector('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]');
+  const tokenPresent = !!(response && response.value && response.value.trim());
+  const text = ((document.title || '') + '\n' + (document.body && document.body.innerText || '')).slice(0, 20000);
+  const lower = text.toLowerCase();
+  const textBlocked = ['turnstile', 'verify you are human', 'additional verification', 'just a moment'].some((s) => lower.includes(s));
   return {
     active: active ? {...attrs(active), ...box(active)} : null,
-    candidates: [...document.querySelectorAll('iframe, [data-sitekey], .cf-turnstile')]
-      .map((el) => ({name: [el.tagName, el.getAttribute('src') || '', el.getAttribute('title') || '', el.className || '', el.getAttribute('data-sitekey') || ''].join(' '), ...box(el)}))
-      .filter((c) => c.w > 0 && c.h > 0),
+    candidates,
+    tokenPresent,
+    textBlocked,
+    blocked: !tokenPresent && (candidates.length > 0 || textBlocked),
+    url: location.href,
+    title: document.title,
   };
 })()
 """)
+
+
+def _turnstile_focus_state():
+    raw = _turnstile_state()
     active = raw.get("active") if raw else None
     candidates = raw.get("candidates", []) if raw else []
     matches, reason = _turnstile_focus_matches(active, candidates)
-    return {**(active or {}), "candidate_count": len(candidates), "matches": matches, "reason": reason}
+    return {
+        **(active or {}),
+        "candidate_count": len(candidates),
+        "matches": matches,
+        "reason": reason,
+        "blocked": bool((raw or {}).get("blocked")),
+        "url": (raw or {}).get("url"),
+        "title": (raw or {}).get("title"),
+    }
+
+
+def _turnstile_click_point(candidate):
+    x = candidate.get("x", 0)
+    y = candidate.get("y", 0)
+    w = candidate.get("w", 0)
+    h = candidate.get("h", 0)
+    if w <= 0 or h <= 0:
+        return None
+    # Turnstile's actual checkbox is near the left edge of the 300x65-ish
+    # iframe/container. Center-clicking the whole widget can hit inert text.
+    return {
+        "x": int(x + min(max(30, w * 0.12), w * 0.5)),
+        "y": int(y + h * 0.5),
+    }
+
+
+def _wait_turnstile_cleared(timeout=8.0, interval=0.25):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        last = _turnstile_state()
+        if not (last or {}).get("blocked"):
+            return True, last
+        time.sleep(interval)
+    return False, last
 
 
 def _dispatch_space_key_for_turnstile():
@@ -289,24 +376,79 @@ def _dispatch_space_key_for_turnstile():
     cdp("Input.dispatchKeyEvent", type="keyUp", **base)
 
 
-def click_cloudflare_turnstile(max_tabs=18, settle=0.25, wait_after=8.0):
-    """Activate a focused Cloudflare Turnstile checkbox by keyboard.
+def click_cloudflare_turnstile(max_tabs=24, settle=0.2, wait_after=2.5, attempts=3, verify_timeout=10.0, try_click=True):
+    """Activate a visible Cloudflare Turnstile checkbox in an authorized browser.
 
-    The helper tabs until focus lands on the Turnstile widget, then sends a raw
-    CDP Space key event. This avoids closed shadow-root/iframe DOM access and
-    matches managed Turnstile flows where coordinate clicks are ignored.
+    Uses two non-evasive human-equivalent activation paths: compositor click at
+    the widget checkbox position, then keyboard Tab→Space when focus lands on a
+    verified Turnstile target. It rejects Cloudflare support/troubleshooting
+    links and verifies that the blocker disappeared before reporting success.
     """
-    last_state = None
-    for i in range(1, max_tabs + 1):
-        press_key("Tab")
-        time.sleep(settle)
-        last_state = _turnstile_focus_state()
-        if last_state.get("matches"):
+    events = []
+    last_state = _turnstile_state()
+    if not (last_state or {}).get("blocked"):
+        return {"activated": False, "already_clear": True, "events": events, "state": last_state}
+
+    for attempt in range(1, attempts + 1):
+        state = _turnstile_state()
+        last_state = state
+        events.append({"event": "attempt_start", "attempt": attempt, "candidate_count": len((state or {}).get("candidates", []))})
+
+        if try_click:
+            for idx, candidate in enumerate((state or {}).get("candidates", []), start=1):
+                point = _turnstile_click_point(candidate)
+                if not point:
+                    continue
+                click_at_xy(point["x"], point["y"])
+                events.append({"event": "candidate_click", "attempt": attempt, "candidate": idx, "point": point})
+                cleared, after = _wait_turnstile_cleared(timeout=verify_timeout)
+                last_state = after
+                if cleared:
+                    return {
+                        "activated": True,
+                        "method": "candidate_click",
+                        "attempt": attempt,
+                        "events": events,
+                        "state": after,
+                    }
+                if wait_after:
+                    time.sleep(wait_after)
+
+        for tab_index in range(1, max_tabs + 1):
+            press_key("Tab")
+            time.sleep(settle)
+            focus = _turnstile_focus_state()
+            last_state = focus
+            events.append({
+                "event": "tab",
+                "attempt": attempt,
+                "index": tab_index,
+                "reason": focus.get("reason"),
+                "matches": focus.get("matches"),
+                "tag": focus.get("tag"),
+                "text": (focus.get("text") or "")[:80],
+            })
+            if not focus.get("matches"):
+                continue
             _dispatch_space_key_for_turnstile()
+            events.append({"event": "space", "attempt": attempt, "tab_presses": tab_index, "focus": focus})
+            cleared, after = _wait_turnstile_cleared(timeout=verify_timeout)
+            last_state = after
+            if cleared:
+                return {
+                    "activated": True,
+                    "method": "tab_space",
+                    "attempt": attempt,
+                    "tab_presses": tab_index,
+                    "focus": focus,
+                    "events": events,
+                    "state": after,
+                }
             if wait_after:
                 time.sleep(wait_after)
-            return {"activated": True, "tab_presses": i, "focus": last_state}
-    raise RuntimeError(f"Turnstile focus not found after {max_tabs} Tab presses; last focus: {last_state}")
+            break
+
+    raise RuntimeError(f"Turnstile not cleared after {attempts} attempt(s); last state: {last_state}; events: {events[-12:]}")
 
 
 def scroll(x, y, dy=-300, dx=0):
